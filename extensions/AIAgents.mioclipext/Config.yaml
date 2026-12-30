@@ -1,0 +1,183 @@
+# mioclip
+name:
+  en: AI Agents
+  zh-CN: AI 智能体中心
+identifier: com.mioclip.extension.ai-agents
+version: "1.1.0"
+description:
+  en: "Multiple custom AI agents in a submenu, works with any OpenAI-compatible provider (MiniMax / DeepSeek / Gemini-compat / Ollama)."
+  zh-CN: "二级子菜单挂多个自定义 AI 智能体,每个智能体独立提示词(${选中的文字} 引用选中文本),支持任意 OpenAI 兼容厂商(MiniMax / DeepSeek / 本地 Ollama)。"
+icon: iconify:lucide:bot
+author:
+  name: WorkBuddy
+  url: https://workbuddy.cn
+
+options:
+  # ── 厂商配置 ──────────────────────────────
+  - identifier: baseUrl
+    label: { en: "API Base URL", zh-CN: "API 地址" }
+    type: string
+    default value: "https://api.minimaxi.com/v1"
+    description: "OpenAI 兼容接口地址。MiniMax: https://api.minimaxi.com/v1 · DeepSeek: https://api.deepseek.com/v1 · 本地 Ollama: http://localhost:11434/v1"
+
+  - identifier: apiKey
+    label: { en: "API Key", zh-CN: "API 密钥" }
+    type: secret
+    description: "OpenAI 兼容密钥(加密存储,留空保持不变);本地 Ollama 可留空"
+
+  - identifier: model
+    label: { en: "Model", zh-CN: "模型名称" }
+    type: string
+    default value: "MiniMax-Text-01"
+    description: "厂商提供的模型 ID,如 MiniMax-Text-01 / deepseek-chat / qwen2.5"
+
+  - identifier: temperature
+    label: { en: "Temperature", zh-CN: "温度(创造性)" }
+    type: range
+    min: 0
+    max: 1
+    step: 0.1
+    default value: 0.3
+
+  # ── 行为配置 ──────────────────────────────
+  - identifier: stream
+    label: { en: "Streaming Output", zh-CN: "流式输出(打字机效果)" }
+    type: boolean
+    default value: false
+
+  - identifier: resultMode
+    label: { en: "Result Handling", zh-CN: "结果处理方式" }
+    type: multiple
+    values: [show-result, copy-result, paste-result]
+    value labels: ["气泡预览", "复制到剪贴板", "直接粘贴替换"]
+    default value: show-result
+
+  - identifier: collapse
+    label: { en: "Collapse into Submenu", zh-CN: "折叠为二级子菜单" }
+    type: boolean
+    default value: true
+    description: "开启后所有智能体收进一个二级菜单;关闭则平铺在工具条上"
+
+  # ── 智能体列表(核心) ─────────────────────
+  - identifier: agents
+    label: { en: "Agents", zh-CN: "智能体列表" }
+    type: list
+    item label: { en: "Agent", zh-CN: "智能体" }
+    add label: { en: "Add Agent", zh-CN: "添加智能体" }
+    fields:
+      - identifier: name
+        label: { en: "Name", zh-CN: "名称(按钮标题)" }
+        type: string
+        required: true
+      - identifier: icon
+        label: { en: "Icon", zh-CN: "图标" }
+        type: icon
+        fallback field: name
+      - identifier: prompt
+        label: { en: "Prompt", zh-CN: "提示词" }
+        type: string
+        multiline: true
+        required: true
+        description: "用 ${选中的文字} 代表选中的文本;不写则自动追加在提示词末尾"
+    default value:
+      - name: 翻译
+        icon: iconify:lucide:languages
+        prompt: "中英互译以下文字(中文译英文,英文译中文),只返回译文,不要解释:\n${选中的文字}"
+      - name: 总结
+        icon: iconify:lucide:align-left
+        prompt: "总结以下文字的核心要点,不超过 3 条,条理清晰:\n${选中的文字}"
+      - name: 润色
+        icon: iconify:lucide:sparkles
+        prompt: "润色以下文字,保持原意,使表达更流畅专业,只返回润色结果:\n${选中的文字}"
+      - name: 解释代码
+        icon: iconify:lucide:code
+        prompt: "逐段解释以下代码的作用和逻辑,用中文:\n${选中的文字}"
+
+# 折叠/平铺切换
+submenu option: collapse
+auto unwrap: false
+
+submenu:
+  - from option: agents
+    icon field: icon
+    title field: name
+    requirements: [text]
+    javascript: |
+      const cfg = mioclip.options;
+      const item = mioclip.item || {};
+      const text = mioclip.input.text || "";
+
+      // ── 密钥检查(本地服务豁免)──
+      const isLocal = /localhost|127\.0\.0\.1/i.test(cfg.baseUrl || "");
+      if (!cfg.apiKey && !isLocal) {
+        mioclip.showText("请先在本扩展设置里填写 API 密钥", { preview: true });
+        return null;
+      }
+
+      // ── 提示词模板:${选中的文字} 替换 ──
+      const tpl = String(item.prompt || "");
+      const prompt = tpl.includes("${选中的文字}")
+        ? tpl.split("${选中的文字}").join(text)
+        : tpl + "\n\n" + text;
+
+      const base = String(cfg.baseUrl || "").replace(/\/+$/, "");
+      const headers = { "Content-Type": "application/json" };
+      if (cfg.apiKey) headers["Authorization"] = "Bearer " + cfg.apiKey;
+      const body = {
+        model: cfg.model || "MiniMax-Text-01",
+        temperature: Number(cfg.temperature == null ? 0.3 : cfg.temperature),
+        messages: [
+          { role: "system", content: "你是高效的 AI 助手。严格执行用户指令,只返回结果本身,不要解释、不要前后缀。" },
+          { role: "user", content: prompt }
+        ]
+      };
+
+      const mode = cfg.resultMode || "show-result";
+
+      // ── 流式输出 ──
+      if (cfg.stream) {
+        let acc = "", buf = "";
+        await mioclip.fetch(base + "/chat/completions", {
+          method: "POST",
+          headers: headers,
+          body: JSON.stringify(Object.assign({}, body, { stream: true })),
+          timeout: 60000,
+          idleTimeout: 10000,
+          onChunk: function (chunk) {
+            buf += chunk;
+            const lines = buf.split(/\r?\n/);
+            buf = lines.pop() || "";
+            for (const line of lines) {
+              if (line.indexOf("data:") !== 0) continue;
+              const payload = line.slice(5).trim();
+              if (!payload || payload === "[DONE]") continue;
+              try {
+                const delta = JSON.parse(payload).choices[0].delta.content;
+                if (delta) { acc += delta; mioclip.showText(acc, { preview: true }); }
+              } catch (e) { /* 忽略心跳/解析失败 */ }
+            }
+          }
+        });
+        if (!acc) { mioclip.showFailure("无返回内容"); return null; }
+        if (mode === "paste-result") { mioclip.pasteText(acc); }
+        else if (mode === "copy-result") { mioclip.copyText(acc); mioclip.showSuccess("已复制到剪贴板"); }
+        return null;
+      }
+
+      // ── 普通请求 ──
+      const res = await fetch(base + "/chat/completions", {
+        method: "POST",
+        headers: headers,
+        body: JSON.stringify(body),
+        timeout: 60000
+      });
+      if (!res.ok) { mioclip.showFailure("API 错误 " + res.status); return null; }
+      const data = await res.json();
+      const answer = String((data.choices && data.choices[0] && data.choices[0].message &&
+        data.choices[0].message.content) || "").trim();
+      if (!answer) { mioclip.showFailure("无返回内容"); return null; }
+
+      if (mode === "paste-result") { mioclip.pasteText(answer); }
+      else if (mode === "copy-result") { mioclip.copyText(answer); mioclip.showSuccess("已复制到剪贴板"); }
+      else { mioclip.showText(answer, { preview: true }); }
+      return null;
